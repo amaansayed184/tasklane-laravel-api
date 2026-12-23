@@ -1,6 +1,46 @@
-# Tasklane API
+# Tasklane · Laravel API
 
-Laravel 12, Laravel Sanctum 4 and MySQL 8. Laravel owns migrations, sign-in, permissions, project and task operations. The separate Django command marks unfinished tasks overdue. The public deployment URL is still required for submission.
+Project and task management for a team with two roles. An admin creates projects and assigns work. Each member sees only their assignments and updates their own progress. Once work becomes overdue, only an admin can close it.
+
+**Laravel 12.78 · Sanctum 4.5 · PHP 8.3 · MySQL 8**
+[React workspace](https://github.com/amaansayed184/tasklane-react-frontend) · [Django worker](https://github.com/amaansayed184/tasklane-django-overdue) · [API contract](#json-contract) · [Integration tests](#integration-tests)
+
+## Architecture
+
+```mermaid
+flowchart LR
+    UI[React workspace] -->|JSON and bearer token| API[Laravel API]
+    API -->|Migrations and transactions| DB[(MySQL 8)]
+    JOB[Django worker] -->|Conditional update every minute| DB
+```
+
+Laravel owns the tables, sign-in, validation and authorization. Django reads the same UTC due dates and changes eligible tasks in a single SQL update. The browser refreshes its scoped view after changes, on focus and every minute while visible.
+
+| Operation | Admin | Member |
+|---|---|---|
+| View projects, counts and tasks | All projects | Own tasks and the projects containing them |
+| Create and edit projects | Yes, delete only when empty | No |
+| Create, edit or reassign a task | While active and within its due date | No |
+| Change normal status | No | Own active assignments only |
+| Close an overdue task | Yes | No |
+
+### Deadlines and concurrency
+
+- New work starts in `TODO`. The assignee can move between `TODO` and `IN_PROGRESS` or complete either as `DONE`.
+- The UTC due date is inclusive. At the start of the following day, [TaskService](app/Services/TaskService.php) rejects edits with 409, including while Django is still waiting for its next run. The worker changes only late active tasks to `OVERDUE`.
+- An admin can move `OVERDUE` to `CLOSED`. Both `DONE` and `CLOSED` are final.
+- Each mutation locks and checks the current row inside a transaction. The optional `expected_status` prevents a stale client from overwriting a newer status. The [project](app/Models/Project.php) and [task](app/Models/Task.php) scopes also protect detail views and counts. The controllers eager load related records.
+
+## Clone the complete workspace
+
+For the API alone, clone the first repository and enter `laravel-api`. For the full system, run all three commands from an empty directory with GitHub access. Keep these local names so the integration tests can locate both services.
+
+```sh
+git clone https://github.com/amaansayed184/tasklane-laravel-api.git laravel-api
+git clone https://github.com/amaansayed184/tasklane-django-overdue.git django-overdue
+git clone https://github.com/amaansayed184/tasklane-react-frontend.git react-frontend
+cd laravel-api
+```
 
 ## Start locally
 
@@ -12,7 +52,18 @@ CREATE USER 'task_api'@'127.0.0.1' IDENTIFIED BY RANDOM PASSWORD;
 GRANT SELECT,INSERT,UPDATE,DELETE,CREATE,ALTER,INDEX,DROP,REFERENCES ON tasklane.* TO 'task_api'@'127.0.0.1';
 ```
 
-Save the generated password privately in the local `.env` only. These privileges allow migrations on this database. Use a separate migration identity for a hosted deployment. From this repository in Windows PowerShell run the lines below. On Linux use `cp .env.example .env` instead of Copy-Item. Only copy when no environment file exists.
+Save the generated password privately in the local `.env` only. These privileges allow migrations on this database. Use a separate migration identity for a hosted deployment. Copy [the environment template](.env.example) only for a fresh installation. Use the following commands from this repository.
+
+**Linux**
+
+```bash
+cp .env.example .env
+composer install
+php artisan key:generate
+# Edit .env before migrating.
+```
+
+**Windows PowerShell**
 
 ```powershell
 Copy-Item .env.example .env
@@ -29,7 +80,17 @@ php vendor/bin/phpunit --colors=never
 php -S 127.0.0.1:8019 -t public public/index.php
 ```
 
-Open `http://127.0.0.1:8019/up` to check the process. `GET /api/me` returns 401 until authenticated. The CLI server is local only. PHPUnit uses a private in-memory SQLite database. A separate HTTP integration test against MySQL and the Django command is in the combined handoff. Local demo emails are `admin@tasklane.test`, `sam@tasklane.test` and `jo@tasklane.test`. The shared throwaway seed password is `DemoOnly!2026`. The seeder rejects production and leaves existing users untouched.
+Open [the health check](http://127.0.0.1:8019/up). An unauthenticated request to `GET /api/me` returns JSON with HTTP 401. Keep the development server local. Use the [worker setup](https://github.com/amaansayed184/tasklane-django-overdue#setup) after migrations and the [frontend setup](https://github.com/amaansayed184/tasklane-react-frontend#local-setup) for the browser.
+
+### Local demo accounts
+
+The [seeder](database/seeders/DatabaseSeeder.php) creates fictional records in local or test environments. The shared **local demo only** password is `DemoOnly!2026`. Never use these accounts on a hosted service.
+
+| Role | Email |
+|---|---|
+| Administrator | `admin@tasklane.test` |
+| Assigned member | `sam@tasklane.test` |
+| Second member for scope checks | `jo@tasklane.test` |
 
 ## JSON contract
 
@@ -72,13 +133,60 @@ Example task payload. Replace the ID with an ID from `GET /users` and pick a cur
 
 All five fields are required. Title limit 160, description limit 5000, priority LOW/MEDIUM/HIGH, date YYYY-MM-DD, assignee must have USER role. The project comes from the create URL. Task metadata endpoints reject status and project_id.
 
-## Rules and code map
+### Example status change
 
-- `routes/api.php` and `app/Http/Middleware/AdminOnly.php` enforce authentication and admin operations. A user sees only projects containing their own tasks. Counts, direct links, task detail and project detail use the same scopes. Relationships are eager loaded in the controllers.
-- `app/Services/TaskService.php` locks the row in a transaction and checks ownership, current state and the UTC cutoff before writing. A project lock serializes task creation with deletion. The database also restricts non-empty project deletion.
-- TODO and IN_PROGRESS may move between each other or to DONE. DONE and CLOSED are terminal. A task stays actionable throughout its due date in UTC. Once the next date starts, Laravel blocks edits even before Django writes OVERDUE. The admin can close it after the sweep. No Laravel cron changes overdue status.
-- For production create a **new** account privately via `php artisan tasklane:admin` with the prompts on a trusted terminal. It refuses existing emails. Public sign-up always creates USER. Never deploy the local demo fixtures.
+Send `PATCH /api/tasks/{id}/status` with the assignee's bearer token and the following JSON.
 
-## Hosting
+```json
+{"status":"IN_PROGRESS","expected_status":"TODO"}
+```
 
-Run `composer install --no-dev --optimize-autoloader`. Supply dedicated production environment variables, a single saved random APP_KEY, APP_ENV=production, APP_DEBUG=false, HTTPS origins and verified MySQL TLS. Point PHP-FPM and your web server at `public/` only, forward Authorization and route requests to index.php. Allow writes to storage and bootstrap/cache. Run `php artisan migrate --force` with the migration account, switch to runtime credentials, then `php artisan config:cache` and `php artisan route:cache`. Keep private files and logs outside the document root. Set up Django against this same schema. Verify the public API, token login, browser CORS and worker before submission.
+A stale status returns 409. Someone else's task returns 404. Use the [route declarations](routes/api.php) for the complete list of HTTP verbs and paths.
+
+## Integration tests
+
+Run against a **fresh, disposable local MySQL database**. The [test helpers](tests/system) create uniquely named temporary projects, move test dates back through a local-only PHP fixture and clean up afterward. A sweep processes every eligible row in that database. Keep the fixture outside the public web root.
+
+First install the [Django environment](https://github.com/amaansayed184/tasklane-django-overdue#setup) in its repository. Leave the API running on port 8019. Pause any repeating worker for the concurrent test. From the **parent directory containing all three clones**, copy the shared test helpers once.
+
+**Linux**
+
+```bash
+cp -R laravel-api/tests/system checks
+django-overdue/.venv/bin/python checks/workflow.py
+# Start the 60-second worker in another terminal, then verify its next cycle.
+django-overdue/.venv/bin/python checks/scheduled.py
+```
+
+**Windows PowerShell**
+
+```powershell
+Copy-Item .\laravel-api\tests\system .\checks -Recurse
+.\django-overdue\.venv\Scripts\python.exe .\checks\workflow.py
+# Start the 60-second worker in another terminal before this last command.
+.\django-overdue\.venv\Scripts\python.exe .\checks\scheduled.py
+```
+
+The [React browser suite](https://github.com/amaansayed184/tasklane-react-frontend#test-the-production-build) uses the same `checks` directory. Use PHP on PATH. If repeated logins trigger rate limiting, allow the one-minute window to expire.
+
+### Local results
+
+| Check | Verified result |
+|---|---|
+| PHPUnit with in-memory SQLite | 6 tests, 59 assertions passed, including registration, private admin creation, ownership, reassignment and final states |
+| Fresh MySQL 8.0.46 install | Both migrations ran and the seed created 3 users, 3 projects and 7 tasks |
+| HTTP and Django integration | Two concurrent sweeps updated 2 and 0 rows. Laravel returned OVERDUE for both late active tasks, DONE for the completed task and TODO for the task due today |
+| Permissions | A member could neither reopen nor close late work. Admin close succeeded, a second close failed and logout revoked the token |
+| CORS | The configured frontend origin was accepted and an unrelated origin was excluded |
+
+These checks ran on Linux. Windows and a hosted environment remain unverified.
+
+## Deployment
+
+**A hosted HTTPS API URL ending in `/api` is required before submission. No live deployment has been made.**
+
+1. Use a persistent MySQL database with verified TLS. Store private values in the hosting environment. Set `APP_ENV=production`, `APP_DEBUG=false`, a stable random `APP_KEY`, `APP_URL` and the exact `FRONTEND_URL`. Use separate migration, API and worker identities.
+2. Run `composer install --no-dev --optimize-autoloader`. Configure PHP-FPM with only `public/` as the document root. Forward Authorization and route requests to index.php. Allow writes to storage and bootstrap/cache.
+3. Run `php artisan migrate --force` with the migration account. Switch to runtime credentials before `php artisan config:cache` and `php artisan route:cache`. Never seed the public instance with local demo data.
+4. In a private interactive console, run `php artisan tasklane:admin` to create a new admin. The command refuses existing emails. Create a separate reviewer member through registration and share temporary credentials privately.
+5. Configure the [Django schedule](https://github.com/amaansayed184/tasklane-django-overdue#scheduling), set the frontend API URL, then verify `/up`, token login, CORS, task assignments, overdue handling and close over HTTPS.
