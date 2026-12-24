@@ -17,13 +17,18 @@ class OverdueController extends Controller
         $lock = Cache::lock('tasklane-overdue', 75);
         abort_unless($lock->get(), 409, 'A deadline check is already running.');
         try {
+            // Apache may not pass its startup environment to subprocesses.
+            $database = config('database.connections.mysql');
             $job = new Process(['/opt/venv/bin/python', 'manage.py', 'mark_overdue'], '/opt/worker', [
+                'DB_HOST' => $database['host'],
+                'DB_PORT' => (string) $database['port'],
+                'DB_DATABASE' => $database['database'],
                 'DB_USERNAME' => 'task_worker',
                 'DB_PASSWORD' => config('overdue.worker_password'),
                 'APP_KEY' => false,
                 'OVERDUE_TRIGGER_TOKEN' => false,
                 'HTTP_AUTHORIZATION' => false,
-                'RAILWAY_SERVICE_ID' => false,
+                'WORKER_DB_PASSWORD' => false,
             ]);
             $job->setTimeout(55);
             $job->mustRun();
