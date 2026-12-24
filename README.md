@@ -1,5 +1,9 @@
 # Tasklane · Laravel API
 
+[Live workspace](https://tasklane-malta.up.railway.app) · [API overview](https://tasklane-malta.up.railway.app/api) · [Health check](https://tasklane-malta.up.railway.app/up)
+
+Use the separate reviewer credentials provided privately. The app and database can sleep between visits. Allow a little extra time on the first request.
+
 Project and task management for a team with two roles. An admin creates projects and assigns work. Each member sees only their assignments and updates their own progress. Once work becomes overdue, only an admin can close it.
 
 **Laravel 12.78 · Sanctum 4.5 · PHP 8.3 · MySQL 8**
@@ -11,7 +15,7 @@ Project and task management for a team with two roles. An admin creates projects
 flowchart LR
     UI[React workspace] -->|JSON and bearer token| API[Laravel API]
     API -->|Migrations and transactions| DB[(MySQL 8)]
-    JOB[Django worker] -->|Conditional update every minute| DB
+    JOB[Django worker] -->|Scheduled conditional update| DB
 ```
 
 Laravel owns the tables, sign-in, validation and authorization. Django reads the same UTC due dates and changes eligible tasks in a single SQL update. The browser refreshes its scoped view after changes, on focus and every minute while visible.
@@ -104,6 +108,7 @@ This is an abbreviated example of `GET /me`. Responses may include timestamps. A
 
 | Method and path | Access | Body or result |
 |---|---|---|
+| GET / | Public | API overview at the /api base URL |
 | POST /register | Public | name up to 100, email up to 255, password 10–72. Rejects role. Returns user with USER role and token. |
 | POST /login | Public | email and password. Returns user and token. |
 | GET /me · POST /logout | Signed in | Current user · revoke current token. |
@@ -173,17 +178,33 @@ The [React browser suite](https://github.com/amaansayed184/tasklane-react-fronte
 
 | Check | Verified result |
 |---|---|
-| PHPUnit with in-memory SQLite | 6 tests, 59 assertions passed, including registration, private admin creation, ownership, reassignment and final states |
+| PHPUnit with in-memory SQLite | 8 tests, 66 assertions passed, including registration, ownership, final states, the API overview and worker authentication |
 | Fresh MySQL 8.0.46 install | Both migrations ran and the seed created 3 users, 3 projects and 7 tasks |
 | HTTP and Django integration | Two concurrent sweeps updated 2 and 0 rows. Laravel returned OVERDUE for both late active tasks, DONE for the completed task and TODO for the task due today |
 | Permissions | A member could neither reopen nor close late work. Admin close succeeded, a second close failed and logout revoked the token |
 | CORS | The configured frontend origin was accepted and an unrelated origin was excluded |
 
-These checks ran on Linux. Windows and a hosted environment remain unverified.
+The original Linux checks were repeated on Windows with MySQL 8.4. The hosted checks below used Railway.
 
 ## Deployment
 
-**A hosted HTTPS API URL ending in `/api` is required before submission. No live deployment has been made.**
+### Hosted assessment
+
+The API base is [https://tasklane-malta.up.railway.app/api](https://tasklane-malta.up.railway.app/api). Sign in by sending JSON with `email` and `password` to `POST /api/login`. Use `data.token` as a bearer token on `GET /api/me`, `GET /api/projects` and `GET /api/tasks`. Send `POST /api/logout` to revoke it.
+
+The [Dockerfile](deploy/Dockerfile) builds React with `VITE_API_URL=/api`. Apache serves the built files and Laravel on port 8080. The same image includes the Django command. MySQL runs as a separate private Railway service with persistent storage. [GitHub Actions](https://github.com/amaansayed184/tasklane-django-overdue/actions/workflows/deadlines.yml) sends an authenticated POST to `/api/jobs/overdue`. Only the dedicated scheduler token can start that fixed command. Laravel uses a different MySQL account from Django.
+
+The live check covered both logins, assignment, a member status change, admin readback, a scheduled workflow triggered manually, a locked overdue task and an admin close. The first successful sweep changed two tasks. The next sweep changed zero.
+
+### Redeploy on Railway
+
+1. Clone all three repositories with the names above. Commit any changes first. Run `python deploy/package.py` from this repository. It prints a temporary directory containing the committed application files from all three clones. GitHub pushes alone do not redeploy the app.
+2. For the existing project, keep the current private variables. To provision a new instance, create a private MySQL service with the default `railway` schema and a volume. Set the web service port to 8080, health path to `/up`, and `APP_URL` and `FRONTEND_URL` to the HTTPS origin. Set `DB_HOST` to the private database hostname, `DB_PORT=3306`, `DB_DATABASE=railway` and `DB_USERNAME=task_api`.
+3. Generate a stable Laravel `APP_KEY`. Generate independent random 32-byte values encoded as lowercase hex for `DB_PASSWORD`, `WORKER_DB_PASSWORD` and `OVERDUE_TRIGGER_TOKEN`. Save the trigger token as the matching Actions secret in the Django repository and check the workflow's hostname.
+4. Only for first setup on an empty database, supply `PROVISION_PASSWORD` from MySQL's root password and two different random passwords of at least 20 characters in `REVIEW_ADMIN_PASSWORD` and `REVIEW_MEMBER_PASSWORD`. The [provisioning script](deploy/provision.php) creates the two database identities and reviewer records. Remove all three temporary variables and redeploy after setup. Run future migrations with a dedicated migration identity.
+5. From a Railway CLI directory linked to this project, run `railway up <printed-directory> --path-as-root --service web --environment production`. Check the health URL, sign in, and dispatch the Django workflow to verify the connection. Keep private configuration out of the printed directory.
+
+### Other hosting environments
 
 1. Use a persistent MySQL database with verified TLS. Store private values in the hosting environment. Set `APP_ENV=production`, `APP_DEBUG=false`, a stable random `APP_KEY`, `APP_URL` and the exact `FRONTEND_URL`. Use separate migration, API and worker identities.
 2. Run `composer install --no-dev --optimize-autoloader`. Configure PHP-FPM with only `public/` as the document root. Forward Authorization and route requests to index.php. Allow writes to storage and bootstrap/cache.
