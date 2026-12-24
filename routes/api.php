@@ -1,9 +1,14 @@
 <?php
 
 use App\Http\Controllers\AuthController;
+use App\Http\Controllers\OverdueController;
 use App\Http\Controllers\ProjectController;
 use App\Http\Controllers\TaskController;
 use Illuminate\Support\Facades\Route;
+
+if (config('overdue.token')) {
+    Route::post('jobs/overdue', OverdueController::class);
+}
 
 Route::middleware('throttle:12,1')->group(function () {
     Route::post('register', [AuthController::class, 'register']);
